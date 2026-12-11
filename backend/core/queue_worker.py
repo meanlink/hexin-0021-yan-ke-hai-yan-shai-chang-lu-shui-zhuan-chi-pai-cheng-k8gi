@@ -53,17 +53,33 @@ def perform_one() -> bool:
         return True
 
 
+def wait_for_database(timeout_seconds: float = 30.0) -> None:
+    """Wait for the schema (migrations) to be reachable after a restart."""
+    deadline = time.monotonic() + timeout_seconds
+    while not stop.is_set():
+        try:
+            with transaction() as conn:
+                conn.execute("SELECT 1 FROM jobs LIMIT 1")
+            return
+        except Exception:
+            if time.monotonic() >= deadline:
+                raise
+            log.exception("Worker cannot reach the job table yet; retrying")
+            stop.wait(0.5)
+
+
 def main():
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     logging.basicConfig(level=logging.INFO)
-    with transaction() as conn:
-        conn.execute("SELECT 1 FROM jobs LIMIT 1")
+    wait_for_database()
     threading.Thread(target=publish_heartbeat, daemon=True).start()
     while not stop.is_set():
         try:
             if not perform_one():
-                stop.wait(0.25)
+                # Short idle wait keeps newly reserved receipts moving through
+                # the queue without making the worker poll hot.
+                stop.wait(0.05)
         except Exception:
             log.exception("Worker could not transact")
             time.sleep(1)
